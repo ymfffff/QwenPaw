@@ -14,6 +14,8 @@ import atexit
 from concurrent import futures
 import json
 import logging
+import os
+import platform
 import shlex
 from pathlib import Path
 import signal
@@ -309,8 +311,44 @@ def _use_webkit_fallback() -> bool:
     return sys.platform == "darwin" and _chromium_executable_path() is None
 
 
+# Module-level guard so we mutate NODE_OPTIONS at most once per process.
+_NODE_JITLESS_APPLIED = False
+
+
+def _maybe_apply_node_jitless_workaround() -> None:
+    """Mitigate Playwright/Node V8 JIT crashes on Apple Silicon.
+
+    On some macOS arm64 machines the Node child process Playwright spawns
+    crashes during V8 JIT compilation (Bus error / SIGTRAP, or "browser
+    closed unexpectedly" without ever reaching the URL). Disabling JIT
+    via ``NODE_OPTIONS=--jitless`` is a well-known mitigation.
+
+    To minimise blast radius:
+    * Only set the flag on darwin/arm64. Linux / Windows / Intel Mac
+      don't hit the bug and ``--jitless`` would slow Node 5-20x.
+    * Append to whatever NODE_OPTIONS the caller already set instead of
+      overwriting it (``--max-old-space-size=...`` etc. must survive).
+    * Apply at most once per process (module-level guard + value check).
+    """
+    global _NODE_JITLESS_APPLIED
+    if _NODE_JITLESS_APPLIED:
+        return
+    _NODE_JITLESS_APPLIED = True
+
+    if sys.platform != "darwin" or platform.machine() != "arm64":
+        return
+
+    existing = os.environ.get("NODE_OPTIONS", "").strip()
+    parts = existing.split() if existing else []
+    if "--jitless" in parts:
+        return
+    parts.append("--jitless")
+    os.environ["NODE_OPTIONS"] = " ".join(parts)
+
+
 def _ensure_playwright_async():
     """Import async_playwright; raise ImportError with hint if missing."""
+    _maybe_apply_node_jitless_workaround()
     try:
         from playwright.async_api import async_playwright
 
@@ -326,6 +364,7 @@ def _ensure_playwright_async():
 
 def _ensure_playwright_sync():
     """Import sync_playwright; raise ImportError with hint if missing."""
+    _maybe_apply_node_jitless_workaround()
     try:
         from playwright.sync_api import sync_playwright
 
